@@ -136,6 +136,31 @@ pub fn same_product(device: &NativeDevice, binding: Option<&DeviceBinding>) -> b
     })
 }
 
+/// 同一鼠标的接收器与有线端 PID、产品名不同，但序列号相同。
+/// 返回 0 表示无关，1 表示同一鼠标的另一连接端，2 表示还与绑定处于相同的 HID 集合。
+fn linked_endpoint_level(device: &NativeDevice, binding: Option<&DeviceBinding>) -> u8 {
+    let Some(binding) = binding else {
+        return 0;
+    };
+    let mut parts = binding.collection_signature.splitn(5, '/');
+    let collection = [parts.next(), parts.next(), parts.next()];
+    let serial_number = parts.nth(1).unwrap_or_default();
+    if serial_number.is_empty()
+        || device.serial_number != serial_number
+        || device.vendor_id != binding.vendor_id
+        || device.product_id == binding.product_id
+    {
+        return 0;
+    }
+    let same_collection = collection
+        == [
+            Some(device.interface.to_string().as_str()),
+            Some(device.usage_page.to_string().as_str()),
+            Some(device.usage.to_string().as_str()),
+        ];
+    1 + u8::from(same_collection)
+}
+
 pub fn match_score(device: &NativeDevice, binding: Option<&DeviceBinding>) -> i32 {
     let name = device.product_name.to_ascii_lowercase();
     let mut score = 0;
@@ -253,15 +278,20 @@ pub fn chooser_devices(
     result
 }
 
+/// 绑定端点最先，其次是同一鼠标的另一连接端，最后是绑定设备的其余集合。
 pub fn candidates(devices: &[NativeDevice], binding: Option<&DeviceBinding>) -> Vec<NativeDevice> {
+    let rank = |device: &NativeDevice| match binding_match_level(device, binding) {
+        2 => 3,
+        _ => linked_endpoint_level(device, binding),
+    };
     let mut candidates: Vec<_> = devices
         .iter()
-        .filter(|device| binding_match_level(device, binding) > 0 || same_product(device, binding))
+        .filter(|device| rank(device) > 0 || same_product(device, binding))
         .cloned()
         .collect();
     candidates.sort_by(|left, right| {
-        binding_match_level(right, binding)
-            .cmp(&binding_match_level(left, binding))
+        rank(right)
+            .cmp(&rank(left))
             .then_with(|| match_score(right, binding).cmp(&match_score(left, binding)))
     });
     candidates
@@ -316,6 +346,50 @@ mod tests {
         let result = candidates(&[other, exact.clone()], Some(&binding));
         assert_eq!(result[0].device_id(), exact.device_id());
         assert_eq!(binding_match_level(&result[0], Some(&binding)), 2);
+    }
+
+    #[test]
+    fn cable_endpoint_of_the_bound_mouse_follows_the_exact_receiver() {
+        let endpoint = |path: &str, product_id, usage_page, release| NativeDevice {
+            product_id,
+            usage_page,
+            collection_signature: format!("1/{usage_page}/2/{release}/ABC"),
+            ..device(path, "Wireless mouse dongle", 1, 2)
+        };
+        let receiver = endpoint("receiver", 0x11fe, 65282, 769);
+        let receiver_other = endpoint("receiver-other", 0x11fe, 65284, 769);
+        let cable = endpoint("cable", 0x11f2, 65282, 770);
+        let cable_other = endpoint("cable-other", 0x11f2, 65284, 770);
+        let mut stranger = endpoint("stranger", 0x11f3, 65282, 770);
+        stranger.serial_number = "XYZ".to_owned();
+        let devices = [
+            cable_other,
+            receiver_other,
+            stranger,
+            cable.clone(),
+            receiver.clone(),
+        ];
+        let order = |devices: &[NativeDevice], binding: &DeviceBinding| {
+            candidates(devices, Some(binding))
+                .iter()
+                .map(NativeDevice::device_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(&devices, &receiver.binding()),
+            ["receiver", "cable", "cable-other", "receiver-other"]
+        );
+        assert_eq!(order(&[receiver], &cable.binding()), ["receiver"]);
+    }
+
+    #[test]
+    fn devices_without_serial_are_never_linked() {
+        let mut receiver = device("receiver", "ATK X1", 1, 2);
+        receiver.serial_number.clear();
+        receiver.collection_signature = "1/1/2/1/".to_owned();
+        let mut other = receiver.clone();
+        other.product_id = 0x11f2;
+        assert!(candidates(&[other], Some(&receiver.binding())).is_empty());
     }
 
     #[test]

@@ -18,6 +18,7 @@ const STATUS_CHIPS = {
   loading: { text: '连接中', icon: 'dot', kind: 'neutral' },
   waiting: { text: '未连接', icon: 'dot', kind: 'neutral' },
   unsupported: { text: '待适配', icon: 'alert', kind: 'warn' },
+  offline: { text: '离线', icon: 'dot', kind: 'neutral' },
   error: { text: '读取异常', icon: 'alert', kind: 'error' },
 };
 

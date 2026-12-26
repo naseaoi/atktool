@@ -261,6 +261,7 @@ fn status_label(status: &str) -> &'static str {
         "connected" => "已连接",
         "unsupported" => "待适配",
         "waiting" => "待连接",
+        "offline" => "离线",
         "error" => "异常",
         _ => "加载中",
     }

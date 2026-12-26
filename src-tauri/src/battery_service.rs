@@ -10,7 +10,7 @@ use hidapi::HidApi;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
-    device::{candidates, list_devices, open_path, NativeDevice},
+    device::{candidates, list_devices, open_path, same_product, NativeDevice},
     models::{DeviceBinding, OverlayState, OverlayView},
     protocol::{is_protocol_failure, read_battery, BatteryReading, ProtocolKind, Transport},
     state::{save_preferences, AppState},
@@ -35,6 +35,27 @@ fn update_paths(previous: &mut BTreeSet<String>, current: impl Iterator<Item = S
     let changed = *previous != current;
     *previous = current;
     changed
+}
+
+fn prefer_source(candidates: &mut [NativeDevice], source: Option<&str>) {
+    candidates.sort_by_key(|device| Some(device.device_id().as_str()) != source);
+}
+
+/// 返回 `None` 表示失败次数尚少，继续沿用上次读数。
+fn failure_status(
+    protocol_failure: bool,
+    had_reading: bool,
+    failures: u32,
+) -> Option<&'static str> {
+    if protocol_failure {
+        Some("unsupported")
+    } else if !had_reading {
+        Some("error")
+    } else if failures >= FAILURE_RESET_LIMIT {
+        Some("offline")
+    } else {
+        None
+    }
 }
 
 fn poll_interval(visible: bool, charging: bool, status: &str, percent: Option<u8>) -> Duration {
@@ -186,6 +207,7 @@ struct Runtime {
     visible: bool,
     suspended: bool,
     protocol: Option<(ProtocolKind, Transport)>,
+    last_source: Option<String>,
     topology: TopologySchedule,
     failures: u32,
     last_stable: Option<OverlayState>,
@@ -257,7 +279,11 @@ impl Runtime {
         count: usize,
         interval: Duration,
     ) -> OverlayState {
-        self.remember_binding(device);
+        // 从另一连接端读数时保留原绑定，拔线后仍回到原端点，电量历史也不会重置。
+        if same_product(device, self.binding.as_ref()) {
+            self.remember_binding(device);
+        }
+        self.last_source = Some(device.device_id());
         self.topology
             .observed((reading.charging, reading.charge_status.to_owned()));
         self.failures = 0;
@@ -314,7 +340,7 @@ impl Runtime {
 
     fn refresh_devices(&mut self, devices: Vec<NativeDevice>, scan_devices: bool) -> Duration {
         let count = devices.len();
-        let candidates = candidates(&devices, self.binding.as_ref());
+        let mut candidates = candidates(&devices, self.binding.as_ref());
         if candidates.is_empty() {
             self.protocol = None;
             let overlay = self.waiting(
@@ -326,6 +352,14 @@ impl Runtime {
         }
         let allow_fallback =
             scan_devices || self.protocol.is_none() || self.failures >= FAILURE_RESET_LIMIT;
+        // 鼠标切到有线后接收器仍在线但不再应答，用短超时尽快换到另一端。
+        let fast = scan_devices
+            || candidates
+                .iter()
+                .any(|device| !same_product(device, self.binding.as_ref()));
+        if !scan_devices {
+            prefer_source(&mut candidates, self.last_source.as_deref());
+        }
         let mut errors = Vec::new();
         for device in &candidates {
             let handle = match open_path(&self.api, &device.path) {
@@ -335,14 +369,14 @@ impl Runtime {
                     continue;
                 }
             };
-            let first_read = read_battery(&handle, self.protocol, allow_fallback, scan_devices);
+            let first_read = read_battery(&handle, self.protocol, allow_fallback, fast);
             let result = match first_read {
                 Err(error) if !is_protocol_failure(&error) => {
                     drop(handle);
                     thread::sleep(Duration::from_millis(260));
                     open_path(&self.api, &device.path).and_then(|reopened| {
                         thread::sleep(Duration::from_millis(120));
-                        read_battery(&reopened, None, true, scan_devices)
+                        read_battery(&reopened, None, true, fast)
                     })
                 }
                 result => result,
@@ -376,27 +410,24 @@ impl Runtime {
         if self.failures >= FAILURE_RESET_LIMIT {
             self.protocol = None;
         }
-        if !protocol_failure {
-            if let Some(mut stable) = self.last_stable.clone() {
-                stable.message = format!(
-                    "本次轮询读取失败，已沿用上次成功结果（{} 次）。正在自动重试...",
-                    self.failures
-                );
-                stable.granted_devices_count = count;
-                self.emit(stable);
-                return self.retry_interval();
-            }
+        let status = failure_status(protocol_failure, self.last_stable.is_some(), self.failures);
+        if let (None, Some(mut stable)) = (status, self.last_stable.clone()) {
+            stable.message = format!(
+                "本次轮询读取失败，已沿用上次成功结果（{} 次）。正在自动重试...",
+                self.failures
+            );
+            stable.granted_devices_count = count;
+            self.emit(stable);
+            return self.retry_interval();
         }
+        let status = status.unwrap_or("error");
         let preferences = self.app.state::<AppState>().preferences();
         let overlay = OverlayState {
-            status: if protocol_failure {
-                "unsupported"
-            } else {
-                "error"
-            }
-            .to_owned(),
+            status: status.to_owned(),
             message: if protocol_failure {
                 format!("直连协议暂未完全适配：{error}。可手动刷新或更换绑定设备。")
+            } else if status == "offline" {
+                "鼠标没有应答，可能已关机或休眠。正在自动重试...".to_owned()
             } else {
                 format!("原生 HID 读取异常：{error}。正在自动重试...")
             },
@@ -464,6 +495,7 @@ fn worker_loop(
         visible,
         suspended: false,
         protocol: None,
+        last_source: None,
         topology: TopologySchedule::default(),
         failures: 0,
         last_stable: None,
@@ -508,6 +540,7 @@ fn worker_loop(
                 runtime.topology = TopologySchedule::default();
                 runtime.binding = binding;
                 runtime.protocol = None;
+                runtime.last_source = None;
                 runtime.failures = 0;
                 runtime.last_stable = None;
                 next_poll = Instant::now();
@@ -516,6 +549,8 @@ fn worker_loop(
                 runtime.visible = visible;
                 next_poll = if visible {
                     Instant::now()
+                } else if runtime.failures > 0 {
+                    Instant::now() + runtime.retry_interval()
                 } else {
                     let interval = runtime
                         .last_stable
@@ -664,6 +699,18 @@ mod tests {
             poll_interval(false, false, "idle", Some(20)),
             POLL_HIDDEN_LOW
         );
+    }
+
+    #[test]
+    fn repeated_failures_turn_the_last_reading_offline() {
+        assert_eq!(failure_status(false, true, 1), None);
+        assert_eq!(failure_status(false, true, FAILURE_RESET_LIMIT - 1), None);
+        assert_eq!(
+            failure_status(false, true, FAILURE_RESET_LIMIT),
+            Some("offline")
+        );
+        assert_eq!(failure_status(false, false, 1), Some("error"));
+        assert_eq!(failure_status(true, true, 1), Some("unsupported"));
     }
 
     #[test]
