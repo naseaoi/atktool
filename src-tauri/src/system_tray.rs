@@ -12,6 +12,7 @@ use tauri_plugin_autostart::ManagerExt;
 
 use crate::{
     commands::{apply_overlay_variant, emit_overlay, emit_preferences, refresh_active_source},
+    models::OverlayState,
     state::{save_preferences, AppState},
     tray_text, window_manager,
 };
@@ -47,8 +48,26 @@ fn tray_label(percent: Option<u8>) -> String {
     }
 }
 
-fn tray_color(percent: Option<u8>, charging: bool) -> [u8; 4] {
-    if charging {
+/// 离线时退回最后一次读数，第二项表示该读数并非实时。
+fn displayed_battery(overlay: &OverlayState) -> (Option<u8>, bool) {
+    match overlay.battery_percent {
+        Some(percent) => (Some(percent), false),
+        None => (overlay.view.last_battery_percent, true),
+    }
+}
+
+fn battery_label(percent: Option<u8>, stale: bool) -> String {
+    match percent {
+        Some(percent) if stale => format!("上次电量：{percent}%"),
+        Some(percent) => format!("当前电量：{percent}%"),
+        None => "当前电量：--".to_owned(),
+    }
+}
+
+fn tray_color(percent: Option<u8>, stale: bool, charging: bool) -> [u8; 4] {
+    if stale {
+        [150, 158, 158, 255]
+    } else if charging {
         [126, 230, 168, 255]
     } else if percent.is_some_and(|value| value < 20) {
         [255, 166, 70, 255]
@@ -57,9 +76,9 @@ fn tray_color(percent: Option<u8>, charging: bool) -> [u8; 4] {
     }
 }
 
-fn tray_image(percent: Option<u8>, charging: bool) -> Image<'static> {
+fn tray_image(percent: Option<u8>, stale: bool, charging: bool) -> Image<'static> {
     let text = tray_label(percent);
-    let color = tray_color(percent, charging);
+    let color = tray_color(percent, stale, charging);
     let mut pixels =
         tray_text::render_centered(TRAY_SIZE, &text, color, TEXT_MAX_WIDTH, TEXT_MAX_HEIGHT)
             .unwrap_or_else(|| vec![0u8; TRAY_SIZE * TRAY_SIZE * 4]);
@@ -85,6 +104,7 @@ struct TrayMenuSnapshot {
     compact: bool,
     autostart: bool,
     battery_percent: Option<u8>,
+    battery_stale: bool,
     charging: bool,
 }
 
@@ -142,6 +162,7 @@ fn menu_snapshot(app: &AppHandle) -> TrayMenuSnapshot {
     let state = app.state::<AppState>();
     let overlay = state.overlay();
     let preferences = state.preferences();
+    let (battery_percent, battery_stale) = displayed_battery(&overlay);
     let visible = app
         .get_webview_window("overlay")
         .and_then(|window| window.is_visible().ok())
@@ -154,10 +175,7 @@ fn menu_snapshot(app: &AppHandle) -> TrayMenuSnapshot {
             "显示悬浮窗".to_owned()
         },
         status_text: format!("连接状态：{}", status_label(&overlay.status)),
-        battery_text: overlay
-            .battery_percent
-            .map(|percent| format!("当前电量：{percent}%"))
-            .unwrap_or_else(|| "当前电量：--".to_owned()),
+        battery_text: battery_label(battery_percent, battery_stale),
         device_text: ellipsize(
             &format!(
                 "设备：{}",
@@ -183,7 +201,8 @@ fn menu_snapshot(app: &AppHandle) -> TrayMenuSnapshot {
         always_on_top: preferences.always_on_top,
         compact: preferences.overlay_variant == "compact",
         autostart: preferences.open_at_login,
-        battery_percent: overlay.battery_percent,
+        battery_percent,
+        battery_stale,
         charging: overlay.charging,
     }
 }
@@ -362,13 +381,14 @@ fn handle_menu(app: &AppHandle, id: &str) {
 
 pub fn create(app: &AppHandle) -> Result<(), String> {
     let overlay = app.state::<AppState>().overlay();
+    let (percent, stale) = displayed_battery(&overlay);
     let menu_state = build_menu(app).map_err(|error| error.to_string())?;
     if !app.manage(menu_state) {
         return Err("托盘菜单状态已初始化".to_owned());
     }
     let menu_state = app.state::<TrayMenuState>();
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(tray_image(overlay.battery_percent, overlay.charging))
+        .icon(tray_image(percent, stale, overlay.charging))
         .tooltip("ATK 电量悬浮窗")
         .menu(&menu_state.menu)
         .show_menu_on_left_click(false)
@@ -411,16 +431,27 @@ pub fn update(app: &AppHandle) -> Result<(), String> {
     let menu_state = app.state::<TrayMenuState>();
     let next = menu_snapshot(app);
     let current = menu_state.lock_snapshot().clone();
-    let battery_changed = current.battery_percent != next.battery_percent;
+    let battery_changed = current.battery_percent != next.battery_percent
+        || current.battery_stale != next.battery_stale;
 
     if battery_changed || current.charging != next.charging {
-        tray.set_icon(Some(tray_image(next.battery_percent, next.charging)))
-            .map_err(|error| error.to_string())?;
+        tray.set_icon(Some(tray_image(
+            next.battery_percent,
+            next.battery_stale,
+            next.charging,
+        )))
+        .map_err(|error| error.to_string())?;
     }
     if battery_changed {
         let tooltip = next
             .battery_percent
-            .map(|percent| format!("ATK 电量 {percent}%"))
+            .map(|percent| {
+                if next.battery_stale {
+                    format!("ATK 上次电量 {percent}%（离线）")
+                } else {
+                    format!("ATK 电量 {percent}%")
+                }
+            })
             .unwrap_or_else(|| "ATK 电量悬浮窗".to_owned());
         tray.set_tooltip(Some(tooltip))
             .map_err(|error| error.to_string())?;
@@ -479,7 +510,27 @@ pub fn update(app: &AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ellipsize, tray_label, MENU_LABEL_WIDTH};
+    use super::{
+        battery_label, displayed_battery, ellipsize, tray_color, tray_label, MENU_LABEL_WIDTH,
+    };
+    use crate::models::OverlayState;
+
+    #[test]
+    fn offline_tray_falls_back_to_the_last_reading() {
+        let mut overlay = OverlayState::from_preferences(&Default::default());
+        assert_eq!(displayed_battery(&overlay), (None, true));
+        overlay.view.last_battery_percent = Some(90);
+        assert_eq!(displayed_battery(&overlay), (Some(90), true));
+        overlay.battery_percent = Some(80);
+        assert_eq!(displayed_battery(&overlay), (Some(80), false));
+
+        assert_eq!(battery_label(Some(90), true), "上次电量：90%");
+        assert_eq!(battery_label(None, true), "当前电量：--");
+        assert_ne!(
+            tray_color(Some(90), true, false),
+            tray_color(Some(90), false, false)
+        );
+    }
 
     #[test]
     fn shows_full_marker_instead_of_hundred() {

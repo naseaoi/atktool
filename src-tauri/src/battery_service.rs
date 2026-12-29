@@ -12,7 +12,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::{
     device::{candidates, list_devices, open_path, same_product, NativeDevice},
     models::{DeviceBinding, OverlayState, OverlayView},
-    protocol::{is_protocol_failure, read_battery, BatteryReading, ProtocolKind, Transport},
+    protocol::{
+        is_protocol_failure, read_battery, read_online, BatteryReading, ProtocolKind, Transport,
+    },
     state::{save_preferences, AppState},
     system_tray,
 };
@@ -24,6 +26,9 @@ const POLL_HIDDEN_LOW: Duration = Duration::from_secs(2 * 60);
 const DEVICE_RECONNECT_INTERVAL: Duration = Duration::from_secs(15);
 const DEVICE_WATCH_INTERVAL: Duration = Duration::from_secs(2 * 60);
 const FAILURE_RESET_LIMIT: u32 = 3;
+const ASLEEP_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// 接收器无法区分休眠与关机，休眠超过此时长后按离线展示。
+const ASLEEP_GRACE: Duration = Duration::from_secs(10 * 60);
 
 fn is_placeholder_device_name(name: &str) -> bool {
     let compact = name.split_whitespace().collect::<String>();
@@ -56,6 +61,24 @@ fn failure_status(
     } else {
         None
     }
+}
+
+/// 鼠标休眠期间沿用的读数。读数来源已拔出时，其充电状态不再成立。
+fn asleep_overlay(
+    last_stable: Option<&OverlayState>,
+    asleep_for: Duration,
+    source_present: bool,
+) -> Option<OverlayState> {
+    if asleep_for >= ASLEEP_GRACE {
+        return None;
+    }
+    let mut stable = last_stable?.clone();
+    if !source_present {
+        stable.charging = false;
+        stable.charge_status = "idle".to_owned();
+    }
+    stable.message = "鼠标休眠中，已沿用上次读数，唤醒后自动更新。".to_owned();
+    Some(stable)
 }
 
 fn poll_interval(visible: bool, charging: bool, status: &str, percent: Option<u8>) -> Duration {
@@ -210,6 +233,7 @@ struct Runtime {
     last_source: Option<String>,
     topology: TopologySchedule,
     failures: u32,
+    asleep_since: Option<Instant>,
     last_stable: Option<OverlayState>,
     last_paths: BTreeSet<String>,
     next_device_watch: Instant,
@@ -287,6 +311,7 @@ impl Runtime {
         self.topology
             .observed((reading.charging, reading.charge_status.to_owned()));
         self.failures = 0;
+        self.asleep_since = None;
         let preferences = self.app.state::<AppState>().preferences();
         let overlay = OverlayState {
             status: "connected".to_owned(),
@@ -343,6 +368,7 @@ impl Runtime {
         let mut candidates = candidates(&devices, self.binding.as_ref());
         if candidates.is_empty() {
             self.protocol = None;
+            self.asleep_since = None;
             let overlay = self.waiting(
                 "当前绑定设备未接入，请连接后刷新，或改为更换绑定设备。",
                 count,
@@ -361,7 +387,11 @@ impl Runtime {
             prefer_source(&mut candidates, self.last_source.as_deref());
         }
         let mut errors = Vec::new();
+        let mut asleep_product = None;
         for device in &candidates {
+            if asleep_product == Some(device.product_id) {
+                continue;
+            }
             let handle = match open_path(&self.api, &device.path) {
                 Ok(handle) => handle,
                 Err(error) => {
@@ -369,8 +399,20 @@ impl Runtime {
                     continue;
                 }
             };
-            let first_read = read_battery(&handle, self.protocol, allow_fallback, fast);
+            let asleep = !matches!(self.protocol, Some((ProtocolKind::Hechi, _)))
+                && read_online(&handle) == Some(false);
+            let first_read = if asleep {
+                // 在线标志可能滞后，仍快速试读一次，避免漏掉刚唤醒的鼠标。
+                let output = Some((ProtocolKind::Compx, Transport::Output));
+                read_battery(&handle, output, false, true)
+            } else {
+                read_battery(&handle, self.protocol, allow_fallback, fast)
+            };
             let result = match first_read {
+                Err(_) if asleep => {
+                    asleep_product = Some(device.product_id);
+                    continue;
+                }
                 Err(error) if !is_protocol_failure(&error) => {
                     drop(handle);
                     thread::sleep(Duration::from_millis(260));
@@ -397,6 +439,9 @@ impl Runtime {
                 Err(error) => errors.push(error),
             }
         }
+        if asleep_product.is_some() {
+            return self.handle_asleep(count);
+        }
         let message = if errors.is_empty() {
             "读取设备失败".to_owned()
         } else {
@@ -405,7 +450,27 @@ impl Runtime {
         self.handle_error(message.clone(), is_protocol_failure(&message), count)
     }
 
+    fn handle_asleep(&mut self, count: usize) -> Duration {
+        self.failures = 0;
+        let since = *self.asleep_since.get_or_insert_with(Instant::now);
+        let source_present = self
+            .last_source
+            .as_ref()
+            .is_some_and(|source| self.last_paths.contains(source));
+        let mut overlay =
+            asleep_overlay(self.last_stable.as_ref(), since.elapsed(), source_present)
+                .unwrap_or_else(|| OverlayState {
+                    status: "offline".to_owned(),
+                    needs_user_action: false,
+                    ..self.waiting("鼠标休眠或已关机，唤醒后自动更新。", count)
+                });
+        overlay.granted_devices_count = count;
+        self.emit(overlay);
+        ASLEEP_RETRY_INTERVAL
+    }
+
     fn handle_error(&mut self, error: String, protocol_failure: bool, count: usize) -> Duration {
+        self.asleep_since = None;
         self.failures = self.failures.saturating_add(1);
         if self.failures >= FAILURE_RESET_LIMIT {
             self.protocol = None;
@@ -498,6 +563,7 @@ fn worker_loop(
         last_source: None,
         topology: TopologySchedule::default(),
         failures: 0,
+        asleep_since: None,
         last_stable: None,
         last_paths: Default::default(),
         next_device_watch: Instant::now() + DEVICE_WATCH_INTERVAL,
@@ -542,6 +608,7 @@ fn worker_loop(
                 runtime.protocol = None;
                 runtime.last_source = None;
                 runtime.failures = 0;
+                runtime.asleep_since = None;
                 runtime.last_stable = None;
                 next_poll = Instant::now();
             }
@@ -549,6 +616,8 @@ fn worker_loop(
                 runtime.visible = visible;
                 next_poll = if visible {
                     Instant::now()
+                } else if runtime.asleep_since.is_some() {
+                    Instant::now() + ASLEEP_RETRY_INTERVAL
                 } else if runtime.failures > 0 {
                     Instant::now() + runtime.retry_interval()
                 } else {
@@ -711,6 +780,29 @@ mod tests {
         );
         assert_eq!(failure_status(false, false, 1), Some("error"));
         assert_eq!(failure_status(true, true, 1), Some("unsupported"));
+    }
+
+    #[test]
+    fn sleeping_mouse_keeps_the_last_reading_until_the_grace_ends() {
+        let stable = OverlayState {
+            status: "connected".to_owned(),
+            battery_percent: Some(90),
+            charging: true,
+            charge_status: "charging".to_owned(),
+            ..OverlayState::from_preferences(&Default::default())
+        };
+        let kept = asleep_overlay(Some(&stable), Duration::from_secs(60), true).unwrap();
+        assert_eq!(kept.status, "connected");
+        assert_eq!(kept.battery_percent, Some(90));
+        assert!(kept.charging);
+
+        let unplugged = asleep_overlay(Some(&stable), Duration::from_secs(60), false).unwrap();
+        assert_eq!(unplugged.battery_percent, Some(90));
+        assert!(!unplugged.charging);
+        assert_eq!(unplugged.charge_status, "idle");
+
+        assert!(asleep_overlay(Some(&stable), ASLEEP_GRACE, true).is_none());
+        assert!(asleep_overlay(None, Duration::ZERO, true).is_none());
     }
 
     #[test]

@@ -5,6 +5,8 @@ use hidapi::HidDevice;
 const HID_READ_TIMEOUT_MS: i32 = 3000;
 const HID_FAST_READ_TIMEOUT_MS: i32 = 220;
 const COMPX_REPORT_ID: u8 = 8;
+const COMPX_ONLINE: u8 = 3;
+const COMPX_BATTERY: u8 = 4;
 const HECHI_REPORT_ID: u8 = 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,9 +163,9 @@ fn exchange(
     }
 }
 
-fn build_compx_request() -> [u8; 16] {
+fn build_compx_request(command: u8) -> [u8; 16] {
     let mut request = [0u8; 16];
-    request[0] = 4;
+    request[0] = command;
     let sum = request[..15]
         .iter()
         .fold(COMPX_REPORT_ID, |sum, value| sum.wrapping_add(*value));
@@ -172,7 +174,7 @@ fn build_compx_request() -> [u8; 16] {
 }
 
 fn parse_compx(response: &[u8]) -> Result<BatteryReading, String> {
-    if response.len() < 7 || response[0] != 4 {
+    if response.len() < 7 || response[0] != COMPX_BATTERY {
         return Err("COMPX 返回内容不匹配".to_owned());
     }
     if response[1] == 255 {
@@ -194,7 +196,7 @@ fn read_compx(
     fast: bool,
     transport: Transport,
 ) -> Result<BatteryReading, String> {
-    let request = build_compx_request();
+    let request = build_compx_request(COMPX_BATTERY);
     let response = exchange(
         device,
         COMPX_REPORT_ID,
@@ -202,9 +204,29 @@ fn read_compx(
         18,
         fast,
         transport,
-        |data| data.len() >= 7 && data[0] == 4,
+        |data| data.len() >= 7 && data[0] == COMPX_BATTERY,
     )?;
     parse_compx(&response)
+}
+
+fn parse_compx_online(response: &[u8]) -> Option<bool> {
+    if response.len() < 6 || response[0] != COMPX_ONLINE || response[1] == 255 {
+        return None;
+    }
+    Some(response[5] != 0)
+}
+
+/// 询问接收器鼠标是否在线，由接收器本地应答，不会唤醒鼠标。`None` 表示端点不支持该查询。
+pub fn read_online(device: &HidDevice) -> Option<bool> {
+    let response = by_output(
+        device,
+        COMPX_REPORT_ID,
+        &build_compx_request(COMPX_ONLINE),
+        HID_FAST_READ_TIMEOUT_MS,
+        |data| data.len() >= 6 && data[0] == COMPX_ONLINE,
+    )
+    .ok()?;
+    parse_compx_online(&response)
 }
 
 fn parse_hechi(response: &[u8]) -> Result<BatteryReading, String> {
@@ -319,7 +341,7 @@ mod tests {
 
     #[test]
     fn builds_compx_checksum() {
-        let request = build_compx_request();
+        let request = build_compx_request(COMPX_BATTERY);
         let checksum = request[..15]
             .iter()
             .fold(COMPX_REPORT_ID, |sum, value| sum.wrapping_add(*value))
@@ -345,6 +367,20 @@ mod tests {
         let reading = parse_hechi(&hechi).unwrap();
         assert_eq!(reading.battery_percent, 100);
         assert_eq!(reading.charge_status, "full");
+    }
+
+    #[test]
+    fn parses_receiver_online_flag() {
+        assert_eq!(
+            parse_compx_online(&[3, 0, 0, 0, 1, 1, 0x42, 0x0a]),
+            Some(true)
+        );
+        assert_eq!(
+            parse_compx_online(&[3, 0, 0, 0, 1, 0, 0x42, 0x0a]),
+            Some(false)
+        );
+        assert_eq!(parse_compx_online(&[3, 255, 0, 0, 1, 0]), None);
+        assert_eq!(parse_compx_online(&[4, 0, 0, 0, 2, 90]), None);
     }
 
     #[test]
